@@ -17,6 +17,7 @@ the pieces talk to each other, and why the code is written the way it is.
    - 5.6 [The web server and its routes](#56-the-web-server-and-its-routes)
    - 5.7 [WiFi: station mode and the configuration hotspot](#57-wifi-station-mode-and-the-configuration-hotspot)
    - 5.8 [`setup()` and `loop()`](#58-setup-and-loop)
+   - 5.9 [Posture and the face-down alert](#59-posture-and-the-face-down-alert)
 6. [The Edge Impulse library](#6-the-edge-impulse-library)
 7. [Python tools](#7-python-tools)
 8. [End-to-end workflow](#8-end-to-end-workflow)
@@ -34,6 +35,7 @@ works out:
 - whether the baby is in the image (`present`)
 - where the baby is (`x`, `y` from 0 to 1)
 - which ninth of the crib it is in (`zone`, e.g. `middle-center`)
+- how the baby is lying (`posture`: `face_up`, `face_down`, `side`) and a debounced **face-down alert** (`face_down`)
 - whether it is close to the crib border (`near_edge`) or outside the crib area (`outside_crib`)
 
 It publishes all of that over WiFi as a web page and a JSON endpoint. No server
@@ -217,7 +219,10 @@ Everything you might want to tune is at the top, between the `CONFIG` lines:
 |---|---|---|
 | `AP_SSID` / `AP_PASSWD` | `connect-to-config` / empty | Name and password of the hotspot the board opens when it can't join a WiFi network. |
 | `RESIZE_SQUASH` | `1` | 1 = stretch the full 320×240 frame to 96×96 (whole crib visible). 0 = crop the centre square. Must match Edge Impulse. |
-| `BABY_LABEL` | `"baby"` | The label name used when training. |
+| `BABY_LABELS` | `face_up`, `face_down`, `side`, `baby` | Labels that count as the baby. The posture is taken from which of them wins (section 5.9). `baby` = no posture, for single-label models. |
+| `FACE_DOWN_LABEL` | `"face_down"` | The label that triggers the face-down alert. |
+| `FACE_DOWN_ALERT_FRAMES` | `2` | Consecutive face-down frames before the alert turns on. |
+| `FACE_DOWN_CLEAR_FRAMES` | `3` | Consecutive frames with another posture before it turns off. |
 | `DETECT_THRESHOLD` | `0.55` | Minimum confidence (0–1) for a FOMO cell to count as "baby". Higher = fewer false alarms but more misses. |
 | `CRIB_LEFT/TOP/RIGHT/BOTTOM` | `0,0,1,1` | The crib rectangle inside the image, as fractions. `0,0,1,1` = the whole image. |
 | `EDGE_MARGIN` | `0.12` | How close to the crib border (as a fraction of the crib size) counts as "near edge". |
@@ -407,9 +412,13 @@ string so quotes don't need escaping). Its JavaScript:
 Copies `state` under the lock, then formats it with `snprintf`. Example:
 ```json
 {"present":true,"x":0.512,"y":0.431,"zone":"middle-center","confidence":0.87,
+ "posture":"face_up","posture_conf":0.92,"face_down":false,"face_down_frames":0,
  "near_edge":false,"outside_crib":false,"cells":4,"frames_without_baby":0,
  "dsp_ms":3,"nn_ms":640,"total_ms":690,"frames":1532,"age_ms":120}
 ```
+- `posture`: posture of the last frame where the baby was seen (`face_up`, `face_down`, `side`, `unknown` for a single-label model, `none` when absent).
+- `posture_conf`: share of the cells' confidence that agrees with `posture`. Around 0.5 means the model is torn between two postures.
+- `face_down`: the **alert**, debounced (see 5.9). `face_down_frames`: consecutive face-down frames so far.
 - `cells`: how many FOMO cells fired.
 - `dsp_ms`, `nn_ms`, `total_ms`: time spent in each stage of the last frame.
 - `frames`: frames analysed since boot.
@@ -507,6 +516,65 @@ The web server no longer runs here. `applyRequest` is now written by the web
 server task and read by `loop()`, so it is declared `volatile`, and the handler
 fills the credential buffers **before** setting the flag.
 
+### 5.9 Posture and the face-down alert
+
+The posture comes from the **same FOMO model**. Instead of one label `baby`, the
+model is trained with one label per posture: `face_up`, `face_down` and
+optionally `side`. Each FOMO cell then says both "baby centre here" and which
+posture. Running time barely changes, because only the last layer grows.
+
+**Per frame** (inside `inferenceTask`):
+1. Every cell above `DETECT_THRESHOLD` whose label is in `BABY_LABELS` counts
+   for the **position**, whatever its posture. The position works exactly as before.
+2. The cells' confidences are **summed per label** (`labelScore[]`). The label
+   with the largest sum is the frame's posture. A baby lighting up 3 `face_down`
+   cells (0.8 + 0.7 + 0.6) and 1 `face_up` cell (0.6) is face down, with
+   `posture_conf` = 2.1 / 2.7 ≈ 0.78.
+
+**Debounce** (so one wrong frame doesn't cause or cancel an alarm):
+
+```
+face-down frame ──> faceDownFrames++   ── reaches FACE_DOWN_ALERT_FRAMES (2) ──> alert ON
+other posture   ──> notFaceDownFrames++ ── reaches FACE_DOWN_CLEAR_FRAMES (3) ─> alert OFF
+missed frame    ──> nothing changes (it says nothing about the posture)
+baby absent     ──> alert OFF, counters reset; the "no baby" alert takes over
+```
+
+At ~1–2.5 s per frame, the alert turns on 2–5 s after the baby turns over.
+Raising `FACE_DOWN_ALERT_FRAMES` gives fewer false alarms but a slower alert.
+Clearing needs more frames than raising on purpose: dropping a real alarm is
+worse than keeping a false one a few seconds longer.
+
+**Where the alert shows up:**
+- `/status`: `"face_down": true`
+- the live page: a red **BABY FACE DOWN** banner. After you press "Enable alarm
+  sound" it beeps every second while the alert is on (browsers only allow sound
+  after a click).
+- `/debug.jpg`: face-down cells get a black frame inside the white one
+- serial log: `FACE DOWN` at the end of the line
+- `tools/watch_status.py`: `<-- BABY FACE DOWN`, the highest-priority alert
+
+**Training the posture labels.** The model only knows postures it was trained on:
+- Label every box `face_up`, `face_down` or `side`. Don't mix in plain `baby`
+  boxes: the model would learn a fourth, posture-less class.
+- Collect face-down images in every condition you collect face-up ones: day, IR
+  night, blankets, different spots in the crib. Aim for roughly as many face-down
+  images as face-up ones.
+- Box only what's visible. A baby face down under a blanket may be hard to see,
+  so include such images and check how the model does on them.
+- Your existing face-up photos already have boxes labelled `baby` in Edge Impulse.
+  They must be relabelled `face_up`.
+- Public datasets with posture labels can be converted with `prep_dataset.py`, e.g.
+  `--map prone=face_down --map suspine=face_up --map supine=face_up --map sideways=side
+  --keep face_up --keep face_down --keep side`. Datasets labelled only `baby` (like
+  Babies & Cribs) can't be used for posture unless you relabel them.
+
+With a model that has no `face_down` label, everything else keeps working: the
+posture is `unknown`, the alert never fires, and the serial log warns at boot.
+
+> The face-down alert is a convenience, not a safety device. The model can miss
+> a face-down baby (blanket, darkness, unusual angle), so never rely on it alone.
+
 ---
 
 ## 6. The Edge Impulse library
@@ -548,7 +616,7 @@ interface, but it helps to know what's inside:
    grep -A3 "categories" lib/thetygerpotatto-project-1_inferencing/src/model-parameters/model_variables.h
    ```
    - Resize mode changed → change `RESIZE_SQUASH` (the build stops with an `#error` if it doesn't match).
-   - Label renamed → change `BABY_LABEL`.
+   - Labels renamed → change `BABY_LABELS` / `FACE_DOWN_LABEL`. The serial log lists the model's labels at boot and warns if none match.
    - Input size changed → nothing to do, the code reads it from the library. Larger inputs are slower.
 4. Rebuild from scratch and flash:
    ```bash
@@ -627,6 +695,8 @@ state changes to *no baby*, *outside crib* or *near edge*. The line marked
 
 | Symptom | What to change |
 |---|---|
+| Face-down alarms while the baby is on its back | Raise `FACE_DOWN_ALERT_FRAMES`; add more face-up images in that situation and retrain |
+| Face-down not recognised | Add more face-down images (night, blankets); check `posture_conf` on `/status` |
 | False detections (blanket or toy seen as baby) | Raise `DETECT_THRESHOLD`; add images of those objects **without** boxes to the dataset |
 | Baby missed, especially at night | Lower `DETECT_THRESHOLD`; collect more IR images and retrain |
 | Status flickers present/absent | Raise `ABSENT_AFTER_FRAMES` |

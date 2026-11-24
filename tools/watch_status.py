@@ -28,7 +28,9 @@ def main():
             time.sleep(5)
             continue
 
-        if not s["present"]:
+        if s.get("face_down"):           # .get(): older firmware has no posture fields
+            alert = "BABY FACE DOWN"
+        elif not s["present"]:
             alert = "NO BABY DETECTED"
         elif s["outside_crib"]:
             alert = "BABY OUTSIDE CRIB AREA"
@@ -38,6 +40,7 @@ def main():
             alert = None
 
         line = (f"{datetime.now():%H:%M:%S}  present={s['present']!s:5}  zone={s['zone']:<14} "
+                f"posture={s.get('posture', '?'):<9} "
                 f"x={s['x']:.2f} y={s['y']:.2f} conf={s['confidence']:.2f}  {s['total_ms']} ms")
         if alert and alert != last_alert:
             line += f"   <-- {alert}"   # hook your notification here

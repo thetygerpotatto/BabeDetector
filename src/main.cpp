@@ -37,9 +37,20 @@ static const char *AP_PASSWD = "";
 //   1 = Squash (keeps the whole crib in view)   0 = Fit shortest axis (center crop)
 #define RESIZE_SQUASH 1
 
-// Label the model uses for the baby, and minimum confidence for a detection.
-static const char *BABY_LABEL        = "baby";
+// Labels the model may use for the baby. Every one of them counts as "baby" for
+// the position. When the model was trained with one label per posture, the posture
+// is the label with the highest total confidence among the cells that fired.
+// "baby" (no posture) is kept so older single-label models still work.
+static const char *BABY_LABELS[]     = { "face_up", "face_down", "side", "baby" };
+static const char *FACE_DOWN_LABEL   = "face_down";
+// Minimum confidence for a FOMO cell to count.
 static const float DETECT_THRESHOLD  = 0.55f;
+
+// Face-down alert: it turns on after this many analysed frames in a row with the
+// baby face down, and turns off after this many frames with another posture (or
+// when the baby is reported absent, which is an alert of its own).
+static const int   FACE_DOWN_ALERT_FRAMES = 2;
+static const int   FACE_DOWN_CLEAR_FRAMES = 3;
 
 // Crib area inside the camera image (normalized 0..1). Leave 0,0,1,1 if the
 // crib fills the frame; otherwise measure it on /debug.jpg.
@@ -63,8 +74,9 @@ static const int FRAME_W = 320, FRAME_H = 240;          // QVGA
 static const int IN_W = EI_CLASSIFIER_INPUT_WIDTH;      // 96
 static const int IN_H = EI_CLASSIFIER_INPUT_HEIGHT;
 static const int MAX_BOXES = 16;
+static const int NUM_BABY_LABELS = sizeof(BABY_LABELS) / sizeof(BABY_LABELS[0]);
 
-struct Box { int x, y, w, h; float v; };                // in frame pixels
+struct Box { int x, y, w, h; float v; uint8_t cls; };   // in frame pixels; cls = index in BABY_LABELS
 
 struct Status {
     bool     present = false;
@@ -75,6 +87,10 @@ struct Status {
     bool     nearEdge = false;
     bool     outsideCrib = false;
     char     zone[24] = "none";
+    const char *posture = "none";     // face_up / face_down / side / unknown / none
+    float    postureConf = 0;         // share of the cells' confidence that agrees with posture (0..1)
+    bool     faceDown = false;        // the face-down ALERT (debounced), not just this frame
+    int      faceDownFrames = 0;      // consecutive frames seen face down
     uint32_t dspMs = 0, nnMs = 0, totalMs = 0;
     uint32_t frames = 0;
     uint32_t updatedAt = 0;
@@ -138,6 +154,12 @@ static int getModelData(size_t offset, size_t length, float *out) {
     return 0;
 }
 
+// Index of a model label in BABY_LABELS, or -1 if it isn't a baby label.
+static int babyLabelIndex(const char *label) {
+    for (int i = 0; i < NUM_BABY_LABELS; i++) if (strcmp(label, BABY_LABELS[i]) == 0) return i;
+    return -1;
+}
+
 static void zoneName(float x, float y, char *out, size_t n) {
     // zones relative to the crib area
     float cx = (x - CRIB_LEFT) / (CRIB_RIGHT - CRIB_LEFT);
@@ -158,6 +180,10 @@ static void inferenceTask(void *) {
     float smoothX = 0.5f, smoothY = 0.5f;
     bool  haveSmooth = false;
     int   framesWithout = ABSENT_AFTER_FRAMES;  // start as "absent" until first detection
+    int   faceDownFrames = 0, notFaceDownFrames = 0;
+    bool  faceDownAlert = false;
+    const char *posture = "none";
+    float postureConf = 0;
 
     for (;;) {
         uint32_t t0 = millis();
@@ -194,16 +220,20 @@ static void inferenceTask(void *) {
         Box boxes[MAX_BOXES];
         int n = 0;
         float wsum = 0, wx = 0, wy = 0, best = 0;
+        float labelScore[NUM_BABY_LABELS] = {0};   // summed confidence per label
         for (uint32_t i = 0; i < result.bounding_boxes_count; i++) {
             const ei_impulse_result_bounding_box_t &bb = result.bounding_boxes[i];
-            if (bb.value < DETECT_THRESHOLD || strcmp(bb.label, BABY_LABEL) != 0) continue;
+            if (bb.value < DETECT_THRESHOLD) continue;
+            int cls = babyLabelIndex(bb.label);
+            if (cls < 0) continue;
+            labelScore[cls] += bb.value;
             float cx = sx + (bb.x + bb.width  / 2.0f) * scaleX;   // frame pixels
             float cy = sy + (bb.y + bb.height / 2.0f) * scaleY;
             wx += cx * bb.value; wy += cy * bb.value; wsum += bb.value;
             if (bb.value > best) best = bb.value;
             if (n < MAX_BOXES) {
                 boxes[n++] = { (int)(sx + bb.x * scaleX), (int)(sy + bb.y * scaleY),
-                (int)(bb.width * scaleX), (int)(bb.height * scaleY), bb.value };
+                (int)(bb.width * scaleX), (int)(bb.height * scaleY), bb.value, (uint8_t)cls };
             }
         }
 
@@ -213,11 +243,31 @@ static void inferenceTask(void *) {
             if (!haveSmooth) { smoothX = nx; smoothY = ny; haveSmooth = true; }
             else { smoothX += SMOOTHING * (nx - smoothX); smoothY += SMOOTHING * (ny - smoothY); }
             framesWithout = 0;
+
+            // Posture of this frame = label with the largest summed confidence.
+            int win = 0;
+            for (int c = 1; c < NUM_BABY_LABELS; c++) if (labelScore[c] > labelScore[win]) win = c;
+            posture     = strcmp(BABY_LABELS[win], "baby") == 0 ? "unknown" : BABY_LABELS[win];
+            postureConf = labelScore[win] / wsum;
+
+            // Debounce: a single frame never raises or clears the alert.
+            if (strcmp(BABY_LABELS[win], FACE_DOWN_LABEL) == 0) {
+                faceDownFrames++; notFaceDownFrames = 0;
+                if (faceDownFrames >= FACE_DOWN_ALERT_FRAMES) faceDownAlert = true;
+            } else {
+                notFaceDownFrames++; faceDownFrames = 0;
+                if (notFaceDownFrames >= FACE_DOWN_CLEAR_FRAMES) faceDownAlert = false;
+            }
         } else {
             framesWithout++;
+            // A missed frame is neither face up nor face down: counters stay as they are.
         }
         bool present = framesWithout < ABSENT_AFTER_FRAMES;
-        if (!present) haveSmooth = false;
+        if (!present) {
+            haveSmooth = false;
+            posture = "none"; postureConf = 0;
+            faceDownAlert = false; faceDownFrames = notFaceDownFrames = 0;   // "absent" alert takes over
+        }
 
         xSemaphoreTake(stateLock, portMAX_DELAY);
         state.present       = present;
@@ -234,6 +284,10 @@ static void inferenceTask(void *) {
         smoothY < CRIB_TOP + my  || smoothY > CRIB_BOTTOM - my);
         if (present) zoneName(smoothX, smoothY, state.zone, sizeof(state.zone));
         else         strlcpy(state.zone, "none", sizeof(state.zone));
+        state.posture        = posture;
+        state.postureConf    = postureConf;
+        state.faceDown       = faceDownAlert;
+        state.faceDownFrames = faceDownFrames;
         state.dspMs     = result.timing.dsp;
         state.nnMs      = result.timing.classification;
         state.totalMs   = millis() - t0;
@@ -243,9 +297,10 @@ static void inferenceTask(void *) {
         xSemaphoreGive(stateLock);
 
         if (snap.present)
-        Serial.printf("baby  x=%.2f y=%.2f zone=%s conf=%.2f cells=%d%s  (%lu ms)\n",
-        snap.x, snap.y, snap.zone, snap.confidence, snap.boxCount,
-        snap.nearEdge ? "  NEAR EDGE" : "", (unsigned long)snap.totalMs);
+        Serial.printf("baby  x=%.2f y=%.2f zone=%s posture=%s (%.2f) conf=%.2f cells=%d%s%s  (%lu ms)\n",
+        snap.x, snap.y, snap.zone, snap.posture, snap.postureConf, snap.confidence, snap.boxCount,
+        snap.nearEdge ? "  NEAR EDGE" : "", snap.faceDown ? "  FACE DOWN" : "",
+        (unsigned long)snap.totalMs);
         else
         Serial.printf("no baby (%d frames)  (%lu ms)\n", snap.framesWithout, (unsigned long)snap.totalMs);
 
@@ -266,18 +321,27 @@ static const char INDEX_HTML[] = R"HTML(
 <title>BaBeneitor</title>
 <style>body{font-family:sans-serif;background:#111;color:#eee;text-align:center}
 img{width:100%;max-width:640px;image-rendering:pixelated;border:1px solid #444}
-#s{font-size:1.2em}.warn{color:#f96}</style></head><body>
-<h3>BaBeneitor</h3><img id="v" src="/debug.jpg"><p id="s">-</p>
+#s{font-size:1.2em}.warn{color:#f96}
+#a{display:none;background:#c00;color:#fff;font-size:1.6em;font-weight:bold;padding:.5em;margin:.5em auto;max-width:640px}
+button{font-size:1em;padding:.4em 1em}</style></head><body>
+<h3>BaBeneitor</h3><div id="a"></div><img id="v" src="/debug.jpg"><p id="s">-</p>
+<button id="b">Enable alarm sound</button>
 <script>
-const v=document.getElementById('v'),s=document.getElementById('s');
-let shown=-1,busy=false;
+const v=document.getElementById('v'),s=document.getElementById('s'),a=document.getElementById('a'),b=document.getElementById('b');
+let shown=-1,busy=false,ctx=null;
 v.onload=v.onerror=()=>{busy=false};
+b.onclick=()=>{ctx=ctx||new AudioContext();ctx.resume();b.textContent='Alarm sound on'};
+function beep(){if(!ctx)return;const o=ctx.createOscillator(),g=ctx.createGain();
+o.frequency.value=880;g.gain.value=.3;o.connect(g).connect(ctx.destination);o.start();o.stop(ctx.currentTime+.25)}
 setInterval(async()=>{try{const j=await (await fetch('/status')).json();
 if(j.frames!==shown&&!busy){shown=j.frames;busy=true;v.src='/debug.jpg?f='+j.frames}
+const alarm=j.face_down?'BABY FACE DOWN':(!j.present?'NO BABY DETECTED':'');
+a.style.display=alarm?'block':'none';a.textContent=alarm;if(alarm)beep();
 s.innerHTML=j.present?`Baby at <b>${j.zone}</b> (x ${j.x}, y ${j.y}) conf ${j.confidence}`+
+`<br>Posture: <b>${j.posture.replace('_',' ')}</b> (${Math.round(j.posture_conf*100)}%)`+
 (j.near_edge?' <span class="warn">NEAR EDGE</span>':'')+(j.outside_crib?' <span class="warn">OUTSIDE CRIB</span>':'')
 :'<span class="warn">No baby detected</span>';
-s.innerHTML+=`<br><small>${j.total_ms} ms/frame (model ${j.nn_ms} ms)</small>`}catch(e){}},300);
+s.innerHTML+=`<br><small>${j.total_ms} ms/frame (model ${j.nn_ms} ms)</small>`}catch(e){}},1000);
 </script></body></html>
 )HTML";
 
@@ -298,12 +362,14 @@ static esp_err_t handleStatus(httpd_req_t *req) {
     Status s = state;
     xSemaphoreGive(stateLock);
 
-    char json[384];
+    char json[512];
     snprintf(json, sizeof(json),
         "{\"present\":%s,\"x\":%.3f,\"y\":%.3f,\"zone\":\"%s\",\"confidence\":%.2f,"
+        "\"posture\":\"%s\",\"posture_conf\":%.2f,\"face_down\":%s,\"face_down_frames\":%d,"
         "\"near_edge\":%s,\"outside_crib\":%s,\"cells\":%d,\"frames_without_baby\":%d,"
         "\"dsp_ms\":%lu,\"nn_ms\":%lu,\"total_ms\":%lu,\"frames\":%lu,\"age_ms\":%lu}",
         s.present ? "true" : "false", s.x, s.y, s.zone, s.confidence,
+        s.posture, s.postureConf, s.faceDown ? "true" : "false", s.faceDownFrames,
         s.nearEdge ? "true" : "false", s.outsideCrib ? "true" : "false",
         s.boxCount, s.framesWithout,
         (unsigned long)s.dspMs, (unsigned long)s.nnMs, (unsigned long)s.totalMs,
@@ -350,11 +416,16 @@ static esp_err_t handleDebug(httpd_req_t *req) {
     Status s;
     uint8_t *img = copyLastFrame(&s);
     if (img) {
-        // crib area (gray), FOMO cells (white), estimated center (black/white cross)
+        // crib area (gray), FOMO cells (white; face-down cells get an extra black
+        // frame inside), estimated center (black/white cross)
         drawRect(img, CRIB_LEFT * FRAME_W, CRIB_TOP * FRAME_H,
                  (CRIB_RIGHT - CRIB_LEFT) * FRAME_W, (CRIB_BOTTOM - CRIB_TOP) * FRAME_H, 128);
-        for (int i = 0; i < s.boxCount; i++)
-            drawRect(img, s.boxes[i].x, s.boxes[i].y, s.boxes[i].w, s.boxes[i].h, 255);
+        for (int i = 0; i < s.boxCount; i++) {
+            const Box &b = s.boxes[i];
+            drawRect(img, b.x, b.y, b.w, b.h, 255);
+            if (strcmp(BABY_LABELS[b.cls], FACE_DOWN_LABEL) == 0)
+                drawRect(img, b.x + 2, b.y + 2, b.w - 4, b.h - 4, 0);
+        }
         if (s.present) {
             int cx = s.x * FRAME_W, cy = s.y * FRAME_H;
             for (int d = -10; d <= 10; d++) {
@@ -489,7 +560,18 @@ static void startAP() {
 void setup() {
     Serial.begin(115200);
     Serial.println("\nBaBeneitor - baby detector");
-    Serial.printf("Model input %dx%d, label '%s', threshold %.2f\n", IN_W, IN_H, BABY_LABEL, DETECT_THRESHOLD);
+    Serial.printf("Model input %dx%d, threshold %.2f, labels:", IN_W, IN_H, DETECT_THRESHOLD);
+    bool knowsFaceDown = false, anyBabyLabel = false;
+    for (int i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
+        const char *l = ei_classifier_inferencing_categories[i];
+        Serial.printf(" %s", l);
+        if (babyLabelIndex(l) >= 0) anyBabyLabel = true;
+        if (strcmp(l, FACE_DOWN_LABEL) == 0) knowsFaceDown = true;
+    }
+    Serial.println();
+    if (!anyBabyLabel)  Serial.println("WARNING: none of the model's labels is in BABY_LABELS - nothing will be detected");
+    if (!knowsFaceDown) Serial.printf("WARNING: model has no '%s' label - posture and the face-down alert are disabled\n",
+                                      FACE_DOWN_LABEL);
 
     stateLock  = xSemaphoreCreateMutex();
     lastFrame  = (uint8_t *)ps_malloc(FRAME_W * FRAME_H);
