@@ -1,0 +1,71 @@
+<!doctype html>
+<!--
+  Readable, commented copy of INDEX_HTML from src/main.cpp (the page served at "/").
+  Reference only: the firmware still serves the compressed version inside main.cpp.
+-->
+<html>
+<head>
+  <!-- Makes the page fit phone screens instead of showing a zoomed-out desktop page -->
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>BaBeneitor</title>
+
+  <style>
+    /* Dark page, light text, everything centred */
+    body { font-family: sans-serif; background: #111; color: #eee; text-align: center; }
+
+    /* The camera image: full width but at most 640px.
+       "pixelated" keeps the 320x240 frame sharp when it is enlarged instead of blurring it */
+    img { width: 100%; max-width: 640px; image-rendering: pixelated; border: 1px solid #444; }
+
+    #s    { font-size: 1.2em; }   /* the status text under the image */
+    .warn { color: #f96; }        /* orange, used for warnings */
+  </style>
+</head>
+<body>
+  <h3>BaBeneitor</h3>
+
+  <!-- id="v": the image, loaded from /debug.jpg (frame with boxes drawn on it) -->
+  <img id="v" src="/debug.jpg">
+
+  <!-- id="s": the status text, shows "-" until the first /status reply arrives -->
+  <p id="s">-</p>
+
+  <script>
+    const v = document.getElementById('v');   // the image
+    const s = document.getElementById('s');   // the status paragraph
+
+    // ---- 1. Keep the image updating ----
+    // When an image finishes loading (or fails), wait 1 s and request a new one.
+    // "?t=" + the current time makes every URL different, so the browser
+    // doesn't show a cached copy of the old image.
+    v.onload = v.onerror = () => {
+      setTimeout(() => {
+        v.src = '/debug.jpg?t=' + Date.now();
+      }, 1000);
+    };
+
+    // ---- 2. Keep the status text updating ----
+    // Every 1000 ms: fetch /status (JSON) and rewrite the text.
+    setInterval(async () => {
+      try {
+        const response = await fetch('/status');
+        const j = await response.json();       // e.g. {"present":true,"zone":"middle-center",...}
+
+        if (j.present) {
+          // e.g. "Baby at middle-center (x 0.51, y 0.43) conf 0.87"
+          s.innerHTML = `Baby at <b>${j.zone}</b> (x ${j.x}, y ${j.y}) conf ${j.confidence}`;
+          if (j.near_edge)    s.innerHTML += ' <span class="warn">NEAR EDGE</span>';
+          if (j.outside_crib) s.innerHTML += ' <span class="warn">OUTSIDE CRIB</span>';
+        } else {
+          s.innerHTML = '<span class="warn">No baby detected</span>';
+        }
+
+        // Small second line with how long the last frame took to process
+        s.innerHTML += `<br><small>${j.total_ms} ms/frame</small>`;
+      } catch (e) {
+        // Board unreachable or bad reply: ignore it and try again in 1 s
+      }
+    }, 1000);
+  </script>
+</body>
+</html>

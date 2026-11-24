@@ -1,0 +1,14 @@
+# PlatformIO / editor build output
+.pio/
+.cache/
+compile_commands.json
+
+# Large local data: the dataset lives in Edge Impulse, old models are local backups
+data/
+model_backups/
+*.zip
+
+# Contains real WiFi credentials
+test/curlscript
+
+__pycache__/
