@@ -124,6 +124,12 @@ def main() -> int:
                 break
     print(f"{len(samples)} samples in the project, {len(entries)} entries in {info} "
           f"({len(excluded)} excluded)")
+    for name, src in (("project", [(s["category"], s["boundingBoxes"], s.get("isDisabled")) for s in samples]),
+                      ("local  ", [(e["category"], e["boundingBoxes"], False) for e in entries])):
+        boxes = Counter((c, b["label"]) for c, bbs, off in src if not off for b in bbs)
+        empty = Counter(c for c, bbs, off in src if not off and not bbs)
+        print(f"  {name} boxes: " + ", ".join(f"{c}/{l}={n}" for (c, l), n in sorted(boxes.items()))
+              + "  | no boxes: " + ", ".join(f"{c}={n}" for c, n in sorted(empty.items())))
 
     matched, unmatched, left = match(samples, entries + excluded)
     print(f"Matched {len(matched)} samples. Unmatched: {len(unmatched)} in the project, "
