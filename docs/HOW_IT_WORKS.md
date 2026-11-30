@@ -218,6 +218,7 @@ Everything you might want to tune is at the top, between the `CONFIG` lines:
 | Constant | Default | Meaning |
 |---|---|---|
 | `AP_SSID` / `AP_PASSWD` | `connect-to-config` / empty | Name and password of the hotspot the board opens when it can't join a WiFi network. |
+| `MDNS_HOST` / `FW_VERSION` | `babe-cam` / `0.2` | mDNS name (`http://babe-cam.local/`) and firmware version. `startMdns()` also announces the `_babenitor._tcp` service with TXT `type=camera`, which the Android app uses to find the board without knowing its IP. |
 | `RESIZE_SQUASH` | `1` | 1 = stretch the full 320×240 frame to 96×96 (whole crib visible). 0 = crop the centre square. Must match Edge Impulse. |
 | `BABY_LABELS` | `face_up`, `face_down`, `side`, `baby` | Labels that count as the baby. The posture is taken from which of them wins (section 5.9). `baby` = no posture, for single-label models. |
 | `FACE_DOWN_LABEL` | `"face_down"` | The label that triggers the face-down alert. |
@@ -397,6 +398,7 @@ resumes the model.
 |---|---|---|---|
 | `/` | GET | `handleIndex` | The live HTML page |
 | `/status` | GET | `handleStatus` | JSON with the detection result |
+| `/info` | GET | `handleInfo` | `{"type":"camera","name":"babe-cam","fw":"0.2"}`, used by the app to identify the board |
 | `/debug.jpg` | GET | `handleDebug` | Last analysed frame with drawings |
 | `/capture` | GET | `handleCapture` | Last analysed frame as JPEG |
 | `/capture/bmp`, `/capture.bmp` | GET | `handleCaptureBMP` | Same frame as BMP (lossless) |

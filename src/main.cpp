@@ -18,6 +18,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <ESPmDNS.h>
 #include "esp_http_server.h"
 #include "esp_heap_caps.h"
 #include <Preferences.h>
@@ -32,6 +33,9 @@
 // =============================== CONFIG ===============================
 static const char *AP_SSID   = "connect-to-config";
 static const char *AP_PASSWD = "";
+// mDNS name (http://babe-cam.local/) and service the Babenitor app looks for.
+static const char *MDNS_HOST = "babe-cam";
+static const char *FW_VERSION = "0.2";
 
 // Must match "Resize mode" in the Edge Impulse impulse:
 //   1 = Squash (keeps the whole crib in view)   0 = Fit shortest axis (center crop)
@@ -377,6 +381,13 @@ static esp_err_t handleStatus(httpd_req_t *req) {
     return sendJson(req, json);
 }
 
+static esp_err_t handleInfo(httpd_req_t *req) {
+    char json[128];
+    snprintf(json, sizeof(json), "{\"type\":\"camera\",\"name\":\"%s\",\"fw\":\"%s\"}",
+             MDNS_HOST, FW_VERSION);
+    return sendJson(req, json);
+}
+
 static inline void px(uint8_t *img, int x, int y, uint8_t v) {
     if (x >= 0 && x < FRAME_W && y >= 0 && y < FRAME_H) img[y * FRAME_W + x] = v;
 }
@@ -510,6 +521,7 @@ static bool startWebServer() {
     static const httpd_uri_t routes[] = {
         { "/",             HTTP_GET,  handleIndex,       nullptr },
         { "/status",       HTTP_GET,  handleStatus,      nullptr },
+        { "/info",         HTTP_GET,  handleInfo,        nullptr },
         { "/debug.jpg",    HTTP_GET,  handleDebug,       nullptr },
         { "/capture",      HTTP_GET,  handleCapture,     nullptr },
         { "/capture.bmp",  HTTP_GET,  handleCaptureBMP,  nullptr },
@@ -544,6 +556,18 @@ static bool connectSTA(const String &ssid, const String &password) {
     }
     Serial.println("Connection failed");
     return false;
+}
+
+// Announce http://babe-cam.local and the _babenitor._tcp service so the app can find
+// the board without knowing its IP. Safe to call again after a WiFi mode change.
+static void startMdns() {
+    MDNS.end();
+    if (!MDNS.begin(MDNS_HOST)) { Serial.println("mDNS failed to start"); return; }
+    MDNS.addService("http", "tcp", 80);
+    MDNS.addService("babenitor", "tcp", 80);
+    MDNS.addServiceTxt("babenitor", "tcp", "type", "camera");
+    MDNS.addServiceTxt("babenitor", "tcp", "fw", FW_VERSION);
+    Serial.printf("mDNS: http://%s.local/\n", MDNS_HOST);
 }
 
 static void startAP() {
@@ -588,6 +612,7 @@ void setup() {
     String ssid     = settings.getString("SSID", "");
     String password = settings.getString("PASSWD", "");
     if (!connectSTA(ssid, password)) startAP();
+    startMdns();
 
     if (!startWebServer()) Serial.println("Web server failed to start");
 
@@ -610,6 +635,7 @@ void loop() {
         } else {
             startAP();
         }
+        startMdns();
     }
     delay(50);
 }
