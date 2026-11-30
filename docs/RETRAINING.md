@@ -4,11 +4,22 @@ Goal: replace the single label `baby` with one label per posture, so the firmwar
 can report the posture and raise the face-down alert. How the firmware uses the
 labels is described in `HOW_IT_WORKS.md`, section 5.9.
 
+This project uses **two labels**:
+
 | Label | Meaning |
 |---|---|
 | `face_up` | lying on the back, face visible |
 | `face_down` | lying on the stomach, face towards the mattress |
-| `side` | lying on one side (optional, but it helps the model separate the other two) |
+
+**Side-lying.** With only two labels, every side-lying image must still get one of
+them. Label it by where the face points:
+- face turned up or sideways, nose and mouth clearly free → `face_up`
+- rolled more than halfway towards the stomach, face towards the mattress → `face_down`
+
+When in doubt, choose `face_down`. A false alarm is better than a missed one.
+
+The firmware also accepts a third label, `side`, so you can add it later without
+changing code.
 
 The names must be written exactly like this, in lowercase with an underscore. The
 firmware matches them as text (`BABY_LABELS` and `FACE_DOWN_LABEL` in `src/main.cpp`).
@@ -62,14 +73,14 @@ situation lets you see later where the model struggles:
 python tools/collect.py --url http://<ip> --session face_down_day
 python tools/collect.py --url http://<ip> --session face_down_ir_night --interval 5
 python tools/collect.py --url http://<ip> --session face_down_blanket
-python tools/collect.py --url http://<ip> --session side_day
+python tools/collect.py --url http://<ip> --session face_down_rolled     # on the side, rolled towards the stomach
+python tools/collect.py --url http://<ip> --session face_up_side         # on the side, face free
 python tools/collect.py --url http://<ip> --session face_up_ir_night     # if you don't have IR face-up yet
 ```
 
 What makes a good dataset:
 
-- **Balance.** Roughly as many `face_down` images as `face_up`, and fewer for `side`
-  if you have to. Aim for at least 150–200 per posture.
+- **Balance.** Roughly as many `face_down` images as `face_up`. Aim for at least 150–200 per posture.
 - **Variety beats quantity.** Move the doll to different places in the crib, turn
   its head left and right, change the light, add and remove blankets. Keep
   `--min-diff` above 0 so `collect.py` skips nearly identical frames.
@@ -85,14 +96,15 @@ If you download a Roboflow dataset with posture labels as **COCO JSON**:
 
 ```bash
 python tools/prep_dataset.py --source downloads/vtar-baby \
-    --map prone=face_down --map suspine=face_up --map supine=face_up --map sideways=side \
-    --keep face_up --keep face_down --keep side \
+    --map prone=face_down --map suspine=face_up --map supine=face_up \
+    --keep face_up --keep face_down \
     --out data/edge_impulse_posture
 ```
 
 The script prints the labels it found in the source. Check them, because names
-differ between datasets. Labels it can't map (e.g. `lay`, which doesn't say how
-the baby lies) are dropped. Then upload:
+differ between datasets. Labels that aren't kept are dropped: `lay` (doesn't say how
+the baby lies) and `sideways` (doesn't say where the face points, so it can't be
+sorted into your two labels). Then upload:
 
 ```bash
 edge-impulse-uploader --category training data/edge_impulse_posture/training/*
@@ -107,7 +119,7 @@ them by a lot.
 
 ```bash
 edge-impulse-uploader --category split data/raw/face_down_day/*.png
-edge-impulse-uploader --category split data/raw/side_day/*.png
+edge-impulse-uploader --category split data/raw/face_down_rolled/*.png
 ```
 
 Then in **Labeling queue**:
@@ -164,7 +176,7 @@ pio run -t clean && pio run -t upload -t monitor
 ```
 
 At boot the serial log lists the model's labels. You should see
-`labels: face_down face_up side`, with **no** warning about a missing `face_down`
+`labels: face_down face_up`, with **no** warning about a missing `face_down`
 label. (Edge Impulse sorts labels alphabetically. The order doesn't matter.)
 
 If you trained in a **new** Edge Impulse project instead of this one, the library

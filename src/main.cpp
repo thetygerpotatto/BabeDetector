@@ -14,7 +14,7 @@
 //   /update-creds   POST ssid=...&password=...  -> connect and store credentials
 
 #include <cstdio>
-#include <thetygerpotatto-project-1_inferencing.h>
+#include <Babe-detector_inferencing.h>
 
 #include <Arduino.h>
 #include <WiFi.h>

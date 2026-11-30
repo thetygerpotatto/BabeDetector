@@ -5,6 +5,7 @@ compile_commands.json
 
 # Large local data: the dataset lives in Edge Impulse, old models are local backups
 data/
+dataset/
 model_backups/
 *.zip
 
